@@ -1,5 +1,11 @@
 # Historique des versions
 
+## v0.1.1-alpha
+
+- Nom du projet et du dépôt harmonisé en SpriteEditor.
+- Installateur Windows par utilisateur avec désinstallation et raccourci dans le menu Démarrer.
+- Archive portable Windows 64 bits distincte.
+
 ## v0.1.0-alpha
 
 Première version alpha de SpriteEditor pour Windows 64 bits.
