@@ -1,0 +1,9 @@
+# Produits de compilation et distributions
+*.exe
+*.o
+*.obj
+*.pdb
+/dist/
+
+# Données locales de sprites
+.spriteeditor/
