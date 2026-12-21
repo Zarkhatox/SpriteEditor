@@ -12,6 +12,6 @@ try {
     & $IsccPath 'installer.iss'
     if ($LASTEXITCODE -ne 0) { throw 'Echec de la creation de l installateur.' }
     Compress-Archive -LiteralPath 'dist\SpriteEditor.exe', 'README.md', 'CHANGELOG.md', 'icons-license.txt' `
-        -DestinationPath 'dist\SpriteEditor-v0.1.1-alpha-portable-win64.zip' -Force
+        -DestinationPath 'dist\SpriteEditor-v0.2.0-alpha-portable-win64.zip' -Force
 }
 finally { Pop-Location }

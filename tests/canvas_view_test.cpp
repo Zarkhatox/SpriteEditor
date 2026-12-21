@@ -23,6 +23,11 @@ int main() {
     assert(smallPreview.width == 80 && smallPreview.height == 80 && smallPreview.scale == 10);
     const auto largePreview = fitPreview(160, 130, 16384, 8192, 10);
     assert(largePreview.width == 160 && largePreview.height == 80 && largePreview.scale < 1);
+    for (const int scale : {1, 2, 4, 10}) {
+        const auto preview = fitPreview(320, 130, 500, 500, scale);
+        assert(preview.width == 130 && preview.height == 130);
+        assert(std::abs(preview.scale - 0.26) < 0.00001);
+    }
     assert(easeInOut(0) == 0 && easeInOut(1) == 1 && std::abs(easeInOut(0.5) - 0.5) < 0.00001);
     assert(checkerLight(0, 0) && !checkerLight(1, 0) && checkerLight(1, 1));
     assert(checkerLight(16383, 16383) && !checkerLight(16382, 16383));

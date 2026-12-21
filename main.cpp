@@ -44,6 +44,7 @@ using namespace ui;
 constexpr wchar_t appName[] = L"SpriteEditor";
 constexpr wchar_t preferencesKey[] = L"Software\\SpriteEditor";
 constexpr wchar_t workingFolderName[] = L"WorkingFolder";
+constexpr wchar_t favoriteFoldersName[] = L"FavoriteFolders";
 
 std::optional<fs::path> savedWorkingFolder() {
     DWORD size = 0;
@@ -66,6 +67,34 @@ void saveWorkingFolder(const fs::path& path) {
     RegSetValueExW(key, workingFolderName, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
                    static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
+}
+
+std::vector<fs::path> savedFavoriteFolders() {
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, preferencesKey, favoriteFoldersName, RRF_RT_REG_MULTI_SZ, nullptr, nullptr, &size) != ERROR_SUCCESS ||
+        size < 2 * sizeof(wchar_t) || size > 1024 * 1024 || size % sizeof(wchar_t)) return {};
+    std::wstring data(size / sizeof(wchar_t) + 2, L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, preferencesKey, favoriteFoldersName, RRF_RT_REG_MULTI_SZ, nullptr, data.data(), &size) != ERROR_SUCCESS) return {};
+    std::vector<fs::path> result;
+    for (std::size_t offset = 0; offset < size / sizeof(wchar_t) && data[offset];) {
+        const auto length = wcsnlen(data.c_str() + offset, size / sizeof(wchar_t) - offset);
+        if (!length || offset + length >= size / sizeof(wchar_t)) break;
+        result.emplace_back(data.substr(offset, length));
+        offset += length + 1;
+    }
+    return result;
+}
+
+bool saveFavoriteFolders(const std::vector<fs::path>& folders) {
+    std::wstring data;
+    for (const auto& folder : folders) { data += folder.native(); data.push_back(L'\0'); }
+    data.push_back(L'\0');
+    if (folders.empty()) data.push_back(L'\0');
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, preferencesKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    const auto status = RegSetValueExW(key, favoriteFoldersName, 0, REG_MULTI_SZ, reinterpret_cast<const BYTE*>(data.data()), static_cast<DWORD>(data.size() * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS;
 }
 
 constexpr std::array<Pixel, 32> palette{
@@ -105,8 +134,8 @@ enum Action : WORD {
     rotateLeft, rotateRight, rotateFree, mirrorHorizontal, mirrorVertical,
     circleOutline, circleFilled, rectangleOutline, rectangleFilled,
     recenterSprite, copySelection, pasteSelection, applyRescale, applySelectionScale,
-    brush = 2200, magic, eraser, eyedropper, rectangle, ellipse, hand, fill, replace, rescale, lineTool,
-    addLayer = 2400, deleteLayer, addFrame, gridMenu, toggleCenter, brushMirrorH, brushMirrorV, toggleShiftColor, gridToggleVisible, gridToggleSnap, gridPanel, toggleSpritePreviews,
+    brush = 2200, magic, eraser, eyedropper, rectangle, ellipse, hand, fill, replace, rescale, lineTool, geometryTool,
+    addLayer = 2400, deleteLayer, addFrame, favoriteFolders, gridMenu, toggleCenter, brushMirrorH, brushMirrorV, toggleShiftColor, gridToggleVisible, gridToggleSnap, gridPanel, toggleSpritePreviews,
     firstLayer = 2420, firstLayerVisibility = 2440, firstGridColor = 2500,
     firstHistory = 2240,
     firstSwatch = 2300,
@@ -131,7 +160,8 @@ constexpr std::array toolList{
     ToolInfo{fill, Icon::fill, L"Remplir une zone", L'G', L"Remplit les pixels contigus de la même couleur."},
     ToolInfo{replace, Icon::replace, L"Remplacer la couleur", L'R', L"Remplace partout la couleur du pixel cliqué."},
     ToolInfo{rescale, Icon::square, L"Redimensionner", L'T', L"Modifiez les dimensions ou glissez les poignées du sprite."},
-    ToolInfo{lineTool, Icon::minus, L"Ligne", L'L', L"Glissez pour tracer une ligne  ·  Échap pour annuler"},
+    ToolInfo{lineTool, Icon::minus, L"Ligne", L'L', L"Glissez pour tracer une ligne  ·  Maj : 8 directions  ·  Échap pour annuler"},
+    ToolInfo{geometryTool, Icon::square, L"Géométrie", L'P', L"Cliquez pour placer les sommets, puis sur le premier pour fermer  ·  Maj : 8 directions  ·  Glissez un sommet pour le déplacer  ·  Échap annule"},
 };
 
 enum class PointerButton { left, middle, right };
@@ -466,7 +496,7 @@ public:
     int run();
 
 private:
-    enum class Gesture { idle, stroke, line, selection, moveSelection, rotateSelection, resizeSelection, shape, pan, resizeFolder, resizeTools, resizeSprite, brushSize, shiftColor, gridOpacity, scrollTools };
+    enum class Gesture { idle, stroke, line, selection, moveSelection, rotateSelection, resizeSelection, shape, geometryVertex, pan, resizeFolder, resizeTools, resizeSprite, brushSize, shiftColor, gridOpacity, scrollTools };
 
     static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK listProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data);
@@ -480,7 +510,17 @@ private:
     bool usesStrokeSize() const { return tool_ == brush || tool_ == eraser || tool_ == lineTool; }
     bool overSelection(const std::optional<Point>& pixel) const {
         const auto& selection = tab().frame().selection;
-        return pixel && selection && selection->contains(pixel->x, pixel->y);
+        if (!pixel || !selection) return false;
+        const auto& sprite = tab().frame().editor.sprite();
+        const bool horizontal = brushMirrorH_ || (floatingPaste_ && floatingPaste_->mirrorH);
+        const bool vertical = brushMirrorV_ || (floatingPaste_ && floatingPaste_->mirrorV);
+        for (int copy = 0; copy < 4; ++copy) {
+            if (((copy & 1) && !horizontal) || ((copy & 2) && !vertical)) continue;
+            const int x = (copy & 1) ? sprite.width - 1 - pixel->x : pixel->x;
+            const int y = (copy & 2) ? sprite.height - 1 - pixel->y : pixel->y;
+            if (selection->contains(x, y)) return true;
+        }
+        return false;
     }
     bool showsSelectionTools() const {
         return isMarqueeTool(tool_) || tool_ == magic || tool_ == rotateFree || (tool_ == hand && tab().frame().selection.has_value());
@@ -578,6 +618,7 @@ private:
     void pointerUp(POINT point, PointerButton button);
     void finishGesture();
     void updateSelection(Point end);
+    std::optional<Selection> drawingSelection() const;
     void updateShape(Point end);
     void rememberSelection();
     void restoreSelection(std::size_t index);
@@ -598,7 +639,7 @@ private:
     void selectFrame(std::size_t index);
     void deleteSelectedFrame();
     void setPlaying(bool playing);
-    void addDocument(Sprite sprite, fs::path path);
+    void addDocument(SpriteFrame frame);
     void activateTab(std::size_t index);
     void closeDocument(std::size_t index);
     std::optional<std::size_t> findDocument(const fs::path& path) const;
@@ -608,6 +649,7 @@ private:
     bool saveAnimation(bool saveCopy);
     std::vector<fs::path> fileDialog(FileMode mode) const;
     void setFolder(fs::path path);
+    void showFavoriteFolders();
     void refreshFiles();
     void activateFile();
     void toggleFolder(std::size_t index);
@@ -727,6 +769,7 @@ private:
     std::array<Pixel, 2> activeColors_{0xffffffff, 0xff000000};
     Pixel strokeColor_ = 0;
     fs::path folder_;
+    std::vector<fs::path> favoriteFolders_;
     std::wstring folderButtonLabel_;
     std::vector<FolderEntry> files_;
     std::set<fs::path> expandedFolders_;
@@ -757,6 +800,7 @@ private:
     Point selectionStart_{};
     SelectionEdit selectionEdit_ = SelectionEdit::replace;
     std::optional<Selection> marquee_;
+    std::optional<Selection> drawingSelection_;
     std::optional<SelectionPixels> pendingPaste_;
     std::optional<Sprite> pasteBackground_;
     std::optional<FloatingPaste> floatingPaste_;
@@ -767,8 +811,14 @@ private:
     std::optional<Selection> beforePasteSelection_;
     std::optional<Point> pasteOrigin_;
     Selection moveOrigin_{};
+    bool moveMirrorH_ = false, moveMirrorV_ = false;
+    bool moveFromMirrorH_ = false, moveFromMirrorV_ = false;
     Point moveOffset_{};
     std::optional<Selection> shapePreview_;
+    std::optional<Geometry> geometryDraft_;
+    std::optional<Geometry> geometryDrag_;
+    std::size_t geometryVertex_ = 0;
+    bool geometryDragMirrorH_ = false, geometryDragMirrorV_ = false;
     int rotationDegrees_ = 0;
     int selectionPhase_ = 0;
     int resizeEdges_ = 0;
@@ -778,6 +828,7 @@ private:
     POINT dragStart_{};
     POINT panStart_{};
     Gesture gesture_ = Gesture::idle;
+    bool selectionPanning_ = false;
     Gesture hoveredSplitter_ = Gesture::idle;
     PointerButton capturedButton_ = PointerButton::left;
     HDC focusImageDc_ = nullptr, focusStageDc_ = nullptr;
@@ -885,7 +936,8 @@ void App::layout() {
     add(client_.right - dp(49), dp(12), dp(33), dp(33), redo, Icon::redo);
 
     folderButtonLabel_ = folder_.empty() ? L"Choisir un dossier" : folder_.native();
-    add(dp(12), top + dp(47), folderWidth - dp(63), dp(35), chooseFolder, Icon::folder, folderButtonLabel_.c_str());
+    add(dp(12), top + dp(47), folderWidth - dp(101), dp(35), chooseFolder, Icon::folder, folderButtonLabel_.c_str());
+    add(folderWidth - dp(83), top + dp(47), dp(33), dp(35), favoriteFolders, Icon::down);
     add(folderWidth - dp(45), top + dp(47), dp(33), dp(35), refreshFolder, Icon::refresh);
     const RECT listBounds{dp(12), top + dp(91), folderWidth - dp(12), std::max(top + dp(91), bottom - dp(37))};
     if (!EqualRect(&listBounds_, &listBounds)) {
@@ -1160,6 +1212,7 @@ void App::scrollTools(int offset) {
 
 void App::setTool(Action action) {
     const bool hadSelectionTools = showsSelectionTools();
+    if (action != tool_) geometryDraft_.reset();
     tool_ = action;
     if (hadSelectionTools && !showsSelectionTools()) toolsScroll_ = 0;
     layoutTools();
@@ -1254,7 +1307,7 @@ void App::applySelectionResize(int width, int height) {
     const auto previousSelection = frame.selection;
     const auto previousRevision = frame.editor.revision();
     frame.editor.beginEdit();
-    frame.editor.previewPasteOn(result->background, result->pixels, result->origin);
+    frame.editor.previewPasteOn(result->background, result->pixels, result->origin, result->mirrorH, result->mirrorV);
     frame.selection = result->pixels.shape.translated(result->origin).clippedTo(result->background.width, result->background.height);
     if (frame.editor.finishEdit()) {
         if (frame.selectionRevisions.size() > 128) frame.selectionRevisions.clear();
@@ -1420,7 +1473,7 @@ void App::drawButton(Painter p, const Button& button) const {
                         (button.action == brushRound && brushSettings_.shape == BrushShape::round) ||
                         (button.action == brushSquare && brushSettings_.shape == BrushShape::square);
     const bool over = hovered_ == button.action && enabled(button.action);
-    const bool toolButton = (button.action >= brush && button.action <= lineTool) || isShapeTool(button.action);
+    const bool toolButton = (button.action >= brush && button.action <= geometryTool) || isShapeTool(button.action);
     const COLORREF background = active ? theme.accentBg : (over ? theme.hover : theme.surface);
     const COLORREF edge = active ? theme.accent : (over ? theme.disabled : theme.divider);
     if (!toolButton || active || over) p.rounded(button.rect, background, edge, dp(8));
@@ -1465,7 +1518,7 @@ void App::drawButton(Painter p, const Button& button) const {
         textBounds.right -= dp(toolButton && !isShapeTool(button.action) ? 22 : 5);
         p.text(textBounds, button.label, active ? bold_ : normal_, tint, button.action == chooseFolder ? DT_PATH_ELLIPSIS : (DT_LEFT | DT_END_ELLIPSIS));
     }
-    if (button.action >= brush && button.action <= lineTool) {
+    if (button.action >= brush && button.action <= geometryTool) {
         const auto& tool = toolList[button.action - brush];
         p.text(box(button.rect.right - dp(22), button.rect.top, dp(15), height(button.rect)),
                std::wstring(1, tool.key), mono_, active ? theme.accent : theme.muted, DT_CENTER);
@@ -1976,12 +2029,12 @@ void App::drawInterface(Painter p) {
     p.fill(box(0, status_.top, client_.right, 1), theme.divider);
     std::wstring hint = notice_;
     if (hint.empty()) {
-        if (tool_ >= brush && tool_ <= lineTool) hint = toolList[tool_ - brush].hint;
+        if (tool_ >= brush && tool_ <= geometryTool) hint = toolList[tool_ - brush].hint;
         else if (tool_ == rotateFree) hint = L"Glissez horizontalement sur le canevas pour régler l’angle.";
         else if (tool_ == circleOutline || tool_ == circleFilled) hint = L"Glissez d’un coin à l’autre · Maj pour un cercle parfait.";
         else if (isShapeTool(tool_)) hint = L"Glissez d’un coin à l’autre pour tracer le rectangle.";
     }
-    if (hovered_ >= brush && hovered_ <= lineTool) hint = toolList[hovered_ - brush].hint;
+    if (hovered_ >= brush && hovered_ <= geometryTool) hint = toolList[hovered_ - brush].hint;
     if (isSwatch(hovered_)) {
         const auto swatch = palette[hovered_ - firstSwatch];
         hint = (swatch == 0 ? L"Transparent" : colorName(swatch)) +
@@ -1991,7 +2044,7 @@ void App::drawInterface(Painter p) {
     case fileMenu: hint = L"Menu Fichier  ·  Alt+F"; break;
     case toolsMenu: hint = L"Menu Outils  ·  Alt+O"; break;
     case newSprite: hint = L"Nouveau sprite  ·  Ctrl+N"; break;
-    case openSprite: hint = L"Ouvrir un PNG  ·  Ctrl+O"; break;
+    case openSprite: hint = L"Ouvrir un PNG, JPEG ou WebP  ·  Ctrl+O"; break;
     case saveSprite: hint = L"Enregistrer  ·  Ctrl+S"; break;
     case saveAs: hint = L"Enregistrer sous"; break;
     case saveAll: hint = L"Tout enregistrer  ·  Ctrl+Maj+S"; break;
@@ -1999,6 +2052,7 @@ void App::drawInterface(Painter p) {
     case redo: hint = L"Rétablir  ·  Ctrl+Y"; break;
     case chooseFolder: hint = folder_.native() + L"  ·  Changer de dossier de travail"; break;
     case refreshFolder: hint = L"Actualiser le dossier  ·  F5"; break;
+    case favoriteFolders: hint = L"Dossiers favoris"; break;
     case zoomActual: hint = L"Recentre le sprite à taille réelle  ·  1 pixel du sprite = 1 pixel de l’écran"; break;
     case recenterSprite: hint = L"Recentre le sprite et ajuste le zoom au canevas  ·  F"; break;
     case choosePrimary: hint = L"Modifier la couleur principale  ·  Clic gauche sur le sprite"; break;
@@ -2023,8 +2077,8 @@ void App::drawInterface(Painter p) {
     case stopPlayback: hint = L"Arrêter et revenir à la première image"; break;
     case gridMenu: hint = L"Grille, magnétisme et taille des cellules  ·  K"; break;
     case toggleShiftColor: hint = L"Décaler la teinte des pixels peints"; break;
-    case brushMirrorH: hint = L"Miroir horizontal du crayon"; break;
-    case brushMirrorV: hint = L"Miroir vertical du crayon"; break;
+    case brushMirrorH: hint = L"Miroir horizontal des outils de dessin"; break;
+    case brushMirrorV: hint = L"Miroir vertical des outils de dessin"; break;
     case toggleSpritePreviews: hint = L"Multi view"; break;
     case toggleCenter: hint = grid_.center ? L"Masquer le centre du sprite" : L"Afficher le centre du sprite"; break;
     case addFrame: hint = L"Ajouter une image vide à la fin"; break;
@@ -2162,7 +2216,16 @@ void App::drawCanvas(Painter p) {
         drawGrid(p, image);
     }
     const auto& selection = tab().frame().selection;
-    if (imageVisible && selection && (!marquee_ || selectionEdit_ != SelectionEdit::replace)) drawSelection(p, image, *selection);
+    const auto drawSymmetricSelection = [&](const Selection& shape, bool marquee) {
+        const auto& sprite = tab().frame().editor.sprite();
+        const bool horizontal = brushMirrorH_ || (floatingPaste_ && floatingPaste_->mirrorH);
+        const bool vertical = brushMirrorV_ || (floatingPaste_ && floatingPaste_->mirrorV);
+        for (int copy = 0; copy < 4; ++copy) {
+            if (((copy & 1) && !horizontal) || ((copy & 2) && !vertical)) continue;
+            drawSelection(p, image, shape.reflected(sprite.width, sprite.height, copy & 1, copy & 2), marquee);
+        }
+    };
+    if (imageVisible && selection && (!marquee_ || selectionEdit_ != SelectionEdit::replace)) drawSymmetricSelection(*selection, false);
     if (imageVisible && selection && !marquee_ && !pendingPaste_ && (isMarqueeTool(tool_) || tool_ == hand)) {
         const auto& sprite = tab().frame().editor.sprite();
         const int left = image.left + MulDiv(selection->left, width(image), sprite.width);
@@ -2179,7 +2242,41 @@ void App::drawCanvas(Painter p) {
             p.frame(handle, theme.accent);
         }
     }
-    if (marquee_) drawSelection(p, image, *marquee_, true);
+    if (marquee_) drawSymmetricSelection(*marquee_, true);
+    if (tool_ == geometryTool && imageVisible) {
+        const auto& frame = tab().frame();
+        const auto& geometries = frame.layers[frame.activeLayer].geometries;
+        const auto found = geometries.find(frame.editor.revision());
+        const Geometry* geometry = geometryDraft_ ? &*geometryDraft_ : (geometryDrag_ ? &*geometryDrag_ :
+            (frame.layers[frame.activeLayer].visible && found != geometries.end() ? &found->second : nullptr));
+        if (geometry && !geometry->vertices.empty()) {
+            const auto& sprite = frame.editor.sprite();
+            auto screen = [&](Point v) -> POINT { return {image.left + MulDiv(2 * v.x + 1, width(image), 2 * sprite.width), image.top + MulDiv(2 * v.y + 1, height(image), 2 * sprite.height)}; };
+            const auto pen = CreatePen(PS_SOLID, std::max(1, dp(1)), theme.accent);
+            const auto old = SelectObject(p.dc, pen);
+            for (int copy = 0; copy < 4; ++copy) {
+                if ((copy & 1) && !geometry->mirrorH) continue;
+                if ((copy & 2) && !geometry->mirrorV) continue;
+                auto reflected = [&](Point v) { if (copy & 1) v.x = sprite.width - 1 - v.x; if (copy & 2) v.y = sprite.height - 1 - v.y; return v; };
+                auto first = screen(reflected(geometry->vertices.front()));
+                MoveToEx(p.dc, first.x, first.y, nullptr);
+                for (std::size_t i = 1; i < geometry->vertices.size(); ++i) { const auto v = screen(reflected(geometry->vertices[i])); LineTo(p.dc, v.x, v.y); }
+                if (!geometryDraft_) LineTo(p.dc, first.x, first.y);
+                else if (pointerPixel_) {
+                    auto endpoint = *pointerPixel_;
+                    if (GetKeyState(VK_SHIFT) & 0x8000)
+                        endpoint = constrainLineToSprite(geometry->vertices.back(), endpoint, sprite.width, sprite.height);
+                    const auto v = screen(reflected(endpoint)); LineTo(p.dc, v.x, v.y);
+                }
+                for (const auto vertex : geometry->vertices) {
+                    const auto v = screen(reflected(vertex)); const int half = dp(4);
+                    const auto handle = box(v.x - half, v.y - half, 2 * half + 1, 2 * half + 1);
+                    p.fill(handle, theme.surface); p.frame(handle, theme.accent);
+                }
+            }
+            SelectObject(p.dc, old); DeleteObject(pen);
+        }
+    }
     if (imageVisible) drawBrushFootprint(p, image);
     if (tool_ == rescale && imageVisible) {
         const int half = dp(4);
@@ -2209,10 +2306,10 @@ void App::drawCanvasOverlays(Painter p) {
             if (width(pane) <= 0 || height(pane) <= 0) continue;
             p.fill(pane, theme.stage);
             const auto fitted = canvas_view::fitPreview(width(pane), height(pane), sprite.width, sprite.height, scales[i]);
-            const int imageWidth = i == 3 ? fitted.width : sprite.width * scales[i];
-            const int imageHeight = i == 3 ? fitted.height : sprite.height * scales[i];
+            const int imageWidth = fitted.width;
+            const int imageHeight = fitted.height;
             std::wstring label = std::to_wstring(scales[i] * 100) + L" %";
-            if (i == 3 && fitted.scale < scales[i]) {
+            if (fitted.scale < scales[i]) {
                 const int percent = static_cast<int>(std::lround(fitted.scale * 100));
                 label += L" → " + (percent ? std::to_wstring(percent) : L"<1") + L" %";
             }
@@ -2644,13 +2741,21 @@ void App::pointerDown(POINT point, PointerButton button) {
     stopFocusAnimation();
     if (layerRename_ && !finishLayerRename(true, false)) return;
     if (tabRename_ && !finishTabRename(true, false)) return;
+    if (button == PointerButton::middle && gesture_ == Gesture::selection && inside(canvas_, point)) {
+        selectionPanning_ = true;
+        gesture_ = Gesture::pan;
+        dragStart_ = point;
+        panStart_ = tab().pan;
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
+    }
     if (gesture_ != Gesture::idle || pressed_ != none || pressedTab_ || pressedFrame_ || dragLayer_) return;
     if (gridPanelOpen_ && !inside(gridPanelRect_, point) && hit(point) != gridMenu) {
         gridPanelOpen_ = false; showGridTip_ = false; KillTimer(hwnd_, gridTipTimer); layoutGridPanel(); invalidate();
     }
     const auto clickedAction = hit(point);
-    if (insideSpritePreviews(point) ||
-        (inside(canvasToolbar_, point) && clickedAction == none)) return;
+    if (button != PointerButton::middle && (insideSpritePreviews(point) ||
+        (inside(canvasToolbar_, point) && clickedAction == none))) return;
     frameKeyboardFocus_ = false;
     layerKeyboardFocus_ = clickedAction >= firstLayer && clickedAction < firstLayer + 5;
     if (button == PointerButton::right) {
@@ -2777,6 +2882,68 @@ void App::pointerDown(POINT point, PointerButton button) {
         }
         return;
     }
+    if (tool_ == geometryTool) {
+        if (right || !pixel) return;
+        auto& frame = tab().frame();
+        const auto image = imageRect();
+        const auto& sprite = frame.editor.sprite();
+        auto nearVertex = [&](Point v) {
+            const int x = image.left + MulDiv(2 * v.x + 1, width(image), 2 * sprite.width);
+            const int y = image.top + MulDiv(2 * v.y + 1, height(image), 2 * sprite.height);
+            return std::abs(point.x - x) <= dp(6) && std::abs(point.y - y) <= dp(6);
+        };
+        auto& geometries = frame.layers[frame.activeLayer].geometries;
+        const auto found = geometries.find(frame.editor.revision());
+        if (!geometryDraft_ && frame.layers[frame.activeLayer].visible && found != geometries.end()) {
+            for (int copy = 0; copy < 4; ++copy) {
+                if ((copy & 1) && !found->second.mirrorH) continue;
+                if ((copy & 2) && !found->second.mirrorV) continue;
+                for (std::size_t i = 0; i < found->second.vertices.size(); ++i) {
+                    auto vertex = found->second.vertices[i];
+                    if (copy & 1) vertex.x = sprite.width - 1 - vertex.x;
+                    if (copy & 2) vertex.y = sprite.height - 1 - vertex.y;
+                    if (!nearVertex(vertex)) continue;
+                    geometryDrag_ = found->second; geometryVertex_ = i;
+                    geometryDragMirrorH_ = (copy & 1) != 0; geometryDragMirrorV_ = (copy & 2) != 0;
+                    frame.editor.beginEdit(); gesture_ = Gesture::geometryVertex; SetCapture(hwnd_);
+                    return;
+                }
+            }
+        }
+        Point endpoint = *pixel;
+        bool closesGeometry = false;
+        if (geometryDraft_ && geometryDraft_->vertices.size() >= 3) {
+            for (int copy = 0; copy < 4; ++copy) {
+                if (((copy & 1) && !geometryDraft_->mirrorH) || ((copy & 2) && !geometryDraft_->mirrorV)) continue;
+                auto first = geometryDraft_->vertices.front();
+                if (copy & 1) first.x = sprite.width - 1 - first.x;
+                if (copy & 2) first.y = sprite.height - 1 - first.y;
+                if (nearVertex(first)) { closesGeometry = true; break; }
+            }
+        }
+        if (!closesGeometry && geometryDraft_ && !geometryDraft_->vertices.empty() && (GetKeyState(VK_SHIFT) & 0x8000))
+            endpoint = constrainLineToSprite(geometryDraft_->vertices.back(), endpoint, sprite.width, sprite.height);
+        if (closesGeometry) {
+            if (frame.layers.size() >= 5) { notice_ = L"Cinq calques maximum : libérez un calque pour créer la géométrie."; invalidate(); return; }
+            const int w = sprite.width, h = sprite.height;
+            SpriteLayer layer;
+            for (const auto& existing : frame.layers) layer.label = std::max(layer.label, existing.label + 1);
+            layer.name = translate(L"Géométrie"); layer.editor.reset(Sprite(w, h));
+            frame.layers.push_back(std::move(layer)); frame.selectLayer(frame.layers.size() - 1);
+            frame.editor.beginEdit(); frame.editor.previewImage(rasterizeGeometry(w, h, *geometryDraft_)); frame.editor.finishEdit();
+            frame.layers[frame.activeLayer].geometries[frame.editor.revision()] = *geometryDraft_;
+            geometryDraft_.reset(); frame.layersChanged = true; frame.resizeHistory.clear(); frame.selectedLayers.clear(); frame.layerAnchor = frame.activeLayer;
+            notice_ = L"Géométrie créée : glissez un sommet pour le déplacer.";
+            updateTitle(); layout(); invalidate(true); return;
+        }
+        if (!geometryDraft_) {
+            if (frame.layers.size() >= 5) { notice_ = L"Cinq calques maximum : libérez un calque pour créer la géométrie."; invalidate(); return; }
+            geometryDraft_ = Geometry{{}, activeColors_[0], brushMirrorH_, brushMirrorV_};
+        }
+        if (geometryDraft_->vertices.size() < 4096) geometryDraft_->vertices.push_back(endpoint);
+        notice_ = L"Placez les sommets, puis cliquez sur le premier pour fermer · Maj : 8 directions · Échap annule.";
+        invalidate(); return;
+    }
     if (tool_ == magic) {
         if (right || !pixel) return;
         auto& frame = tab().frame();
@@ -2841,6 +3008,16 @@ void App::pointerDown(POINT point, PointerButton button) {
         selectionStart_ = *pixel;
         moveOrigin_ = *tab().frame().selection;
         movePasteOrigin_ = floatingPaste_;
+        moveMirrorH_ = brushMirrorH_ || (floatingPaste_ && floatingPaste_->mirrorH);
+        moveMirrorV_ = brushMirrorV_ || (floatingPaste_ && floatingPaste_->mirrorV);
+        moveFromMirrorH_ = moveFromMirrorV_ = false;
+        const auto& sprite = tab().frame().editor.sprite();
+        for (int copy = 0; copy < 4; ++copy) {
+            if (((copy & 1) && !moveMirrorH_) || ((copy & 2) && !moveMirrorV_)) continue;
+            const int x = (copy & 1) ? sprite.width - 1 - pixel->x : pixel->x;
+            const int y = (copy & 2) ? sprite.height - 1 - pixel->y : pixel->y;
+            if (moveOrigin_.contains(x, y)) { moveFromMirrorH_ = (copy & 1) != 0; moveFromMirrorV_ = (copy & 2) != 0; break; }
+        }
         moveOffset_ = {};
         tab().frame().editor.beginEdit();
         gesture_ = Gesture::moveSelection;
@@ -2863,6 +3040,7 @@ void App::pointerDown(POINT point, PointerButton button) {
     if (!pixel) return;
     pointerPixel_ = pixel;
     notice_.clear();
+    drawingSelection_ = drawingSelection();
     const auto slot = right ? 1 : 0;
     if (tool_ == lineTool) {
         selectionStart_ = *pixel;
@@ -2871,7 +3049,7 @@ void App::pointerDown(POINT point, PointerButton button) {
         tab().frame().editor.beginEdit();
         gesture_ = Gesture::line;
         SetCapture(hwnd_);
-        tab().frame().editor.previewLine(*pixel, *pixel, strokeColor_, tab().frame().selection ? &*tab().frame().selection : nullptr, strokeBrush_);
+        tab().frame().editor.previewLine(*pixel, *pixel, strokeColor_, drawingSelection_ ? &*drawingSelection_ : nullptr, strokeBrush_, brushMirrorH_, brushMirrorV_);
         invalidate(true);
         return;
     }
@@ -2900,17 +3078,31 @@ void App::pointerDown(POINT point, PointerButton button) {
         strokeColor_ = tool_ == eraser ? 0 : activeColors_[slot];
         strokeBrush_ = strokeSettings();
         SetCapture(hwnd_);
-        invalidate(tab().frame().editor.line(*pixel, *pixel, strokeColor_, tab().frame().selection ? &*tab().frame().selection : nullptr, strokeBrush_, tool_ == eraser, tool_ == brush && brushMirrorH_, tool_ == brush && brushMirrorV_, tool_ == brush && shiftColorEnabled_ ? std::optional<int>{shiftColorDegrees_} : std::nullopt));
+        invalidate(tab().frame().editor.line(*pixel, *pixel, strokeColor_, drawingSelection_ ? &*drawingSelection_ : nullptr, strokeBrush_, tool_ == eraser, brushMirrorH_, brushMirrorV_, tool_ == brush && shiftColorEnabled_ ? std::optional<int>{shiftColorDegrees_} : std::nullopt));
         return;
     }
-    if (tool_ == fill) tab().frame().editor.fill(*pixel, activeColors_[slot], tab().frame().selection ? &*tab().frame().selection : nullptr);
-    if (tool_ == replace) tab().frame().editor.replace(*pixel, activeColors_[slot]);
+    if (tool_ == fill) tab().frame().editor.fill(*pixel, activeColors_[slot], drawingSelection_ ? &*drawingSelection_ : nullptr, brushMirrorH_, brushMirrorV_);
+    if (tool_ == replace) tab().frame().editor.replace(*pixel, activeColors_[slot], brushMirrorH_, brushMirrorV_);
     const bool changed = tab().frame().editor.finishEdit();
+    drawingSelection_.reset();
     if (changed) updateTitle();
     invalidate(changed);
 }
 
 void App::pointerMove(POINT point) {
+    if (gesture_ == Gesture::geometryVertex && geometryDrag_) {
+        const auto pixel = canvasPixel(point, true);
+        if (pixel) {
+            const auto& sprite = tab().frame().editor.sprite();
+            Point vertex = *pixel;
+            if (geometryDragMirrorH_) vertex.x = sprite.width - 1 - vertex.x;
+            if (geometryDragMirrorV_) vertex.y = sprite.height - 1 - vertex.y;
+            geometryDrag_->vertices[geometryVertex_] = vertex;
+            tab().frame().editor.previewImage(rasterizeGeometry(sprite.width, sprite.height, *geometryDrag_));
+            invalidate(true);
+        }
+        return;
+    }
     if (dragLayer_) {
         if (std::abs(point.x - layerDragStart_.x) >= dp(4) || std::abs(point.y - layerDragStart_.y) >= dp(4)) layerDragging_ = true;
         if (layerDragging_ && inside(layersPanel_, point)) {
@@ -2978,7 +3170,7 @@ void App::pointerMove(POINT point) {
         auto result = resizePaste(*resizePasteOrigin_, w, h, origin);
         if (result) {
             auto& frame = tab().frame();
-            frame.editor.previewPasteOn(result->background, result->pixels, result->origin);
+            frame.editor.previewPasteOn(result->background, result->pixels, result->origin, result->mirrorH, result->mirrorV);
             frame.selection = result->pixels.shape.translated(result->origin).clippedTo(result->background.width, result->background.height);
             floatingPaste_ = std::move(result);
             changed = true;
@@ -2992,17 +3184,18 @@ void App::pointerMove(POINT point) {
         const auto end = imagePixel(point);
         const auto& sprite = tab().frame().editor.sprite();
         const Point offset{
-            std::clamp(end.x - selectionStart_.x, -moveOrigin_.right, sprite.width - moveOrigin_.left),
-            std::clamp(end.y - selectionStart_.y, -moveOrigin_.bottom, sprite.height - moveOrigin_.top),
+            std::clamp((end.x - selectionStart_.x) * (moveFromMirrorH_ ? -1 : 1), -moveOrigin_.right, sprite.width - moveOrigin_.left),
+            std::clamp((end.y - selectionStart_.y) * (moveFromMirrorV_ ? -1 : 1), -moveOrigin_.bottom, sprite.height - moveOrigin_.top),
         };
         if (offset.x != moveOffset_.x || offset.y != moveOffset_.y) {
             moveOffset_ = offset;
             if (movePasteOrigin_) {
                 floatingPaste_ = *movePasteOrigin_;
                 floatingPaste_->origin = {movePasteOrigin_->origin.x + offset.x, movePasteOrigin_->origin.y + offset.y};
-                tab().frame().editor.previewPasteOn(floatingPaste_->background, floatingPaste_->pixels, floatingPaste_->origin);
+                floatingPaste_->mirrorH = moveMirrorH_; floatingPaste_->mirrorV = moveMirrorV_;
+                tab().frame().editor.previewPasteOn(floatingPaste_->background, floatingPaste_->pixels, floatingPaste_->origin, moveMirrorH_, moveMirrorV_);
             } else {
-                tab().frame().editor.moveSelection(moveOrigin_, offset);
+                tab().frame().editor.moveSelection(moveOrigin_, offset, moveMirrorH_, moveMirrorV_);
             }
             tab().frame().selection = moveOrigin_.translated(offset);
             changed = true;
@@ -3015,12 +3208,12 @@ void App::pointerMove(POINT point) {
             if (rotationPasteOrigin_) {
                 auto result = transformPaste(*rotationPasteOrigin_, SelectionTransform::rotation, angle);
                 if (result) {
-                    tab().frame().editor.previewPasteOn(result->background, result->pixels, result->origin);
+                    tab().frame().editor.previewPasteOn(result->background, result->pixels, result->origin, result->mirrorH, result->mirrorV);
                     tab().frame().selection = result->pixels.shape.translated(result->origin);
                     floatingPaste_ = std::move(result);
                 }
             } else {
-                tab().frame().selection = tab().frame().editor.transformSelection(moveOrigin_, SelectionTransform::rotation, angle);
+                tab().frame().selection = tab().frame().editor.transformSelection(moveOrigin_, SelectionTransform::rotation, angle, brushMirrorH_, brushMirrorV_);
             }
             changed = true;
         }
@@ -3033,14 +3226,15 @@ void App::pointerMove(POINT point) {
         } else {
             const auto end = *canvasPixel(visible, true);
             if (gesture_ == Gesture::line) {
-                tab().frame().editor.previewLine(selectionStart_, end, strokeColor_, tab().frame().selection ? &*tab().frame().selection : nullptr, strokeBrush_);
+                const auto lineEnd = (GetKeyState(VK_SHIFT) & 0x8000) ? constrainLineDirection(selectionStart_, end) : end;
+                tab().frame().editor.previewLine(selectionStart_, lineEnd, strokeColor_, drawingSelection_ ? &*drawingSelection_ : nullptr, strokeBrush_, brushMirrorH_, brushMirrorV_);
                 changed = true;
             } else if (gesture_ == Gesture::shape) {
                 const auto prior = shapePreview_;
                 updateShape(end);
                 changed = !prior || !sameSelection(*prior, *shapePreview_);
             } else {
-                changed = tab().frame().editor.line(lastStroke_.value_or(end), end, strokeColor_, tab().frame().selection ? &*tab().frame().selection : nullptr, strokeBrush_, tool_ == eraser, tool_ == brush && brushMirrorH_, tool_ == brush && brushMirrorV_, tool_ == brush && shiftColorEnabled_ ? std::optional<int>{shiftColorDegrees_} : std::nullopt);
+                changed = tab().frame().editor.line(lastStroke_.value_or(end), end, strokeColor_, drawingSelection_ ? &*drawingSelection_ : nullptr, strokeBrush_, tool_ == eraser, brushMirrorH_, brushMirrorV_, tool_ == brush && shiftColorEnabled_ ? std::optional<int>{shiftColorDegrees_} : std::nullopt);
                 lastStroke_ = pointerPixel_;
             }
         }
@@ -3051,6 +3245,21 @@ void App::pointerMove(POINT point) {
 }
 
 void App::pointerUp(POINT point, PointerButton button) {
+    if (selectionPanning_) {
+        if (button == PointerButton::middle) {
+            pointerMove(point);
+            selectionPanning_ = false;
+            gesture_ = Gesture::selection;
+            pointerMove(point);
+        } else if (button == capturedButton_) {
+            pointerMove(point);
+            selectionPanning_ = false;
+            gesture_ = Gesture::selection;
+            pointerMove(point);
+            finishGesture();
+        }
+        return;
+    }
     if (button != capturedButton_) return;
     if (dragLayer_) {
         const auto from = *dragLayer_;
@@ -3098,7 +3307,8 @@ void App::pointerUp(POINT point, PointerButton button) {
 }
 
 void App::finishGesture() {
-    const auto previous = gesture_;
+    const auto previous = selectionPanning_ ? Gesture::selection : gesture_;
+    selectionPanning_ = false;
     gesture_ = Gesture::idle;
     pressed_ = none;
     pressedTab_.reset();
@@ -3106,6 +3316,14 @@ void App::finishGesture() {
     dragLayer_.reset(); dropLayer_.reset(); layerDragging_ = false;
     if (GetCapture() == hwnd_) ReleaseCapture();
     auto& frame = tab().frame();
+    if (previous == Gesture::geometryVertex && geometryDrag_) {
+        if (frame.editor.finishEdit()) {
+            frame.layers[frame.activeLayer].geometries[frame.editor.revision()] = *geometryDrag_;
+            updateTitle();
+        }
+        geometryDrag_.reset();
+        invalidate(true);
+    }
     if (previous == Gesture::selection && marquee_) {
         const auto& sprite = frame.editor.sprite();
         const auto candidate = std::exchange(marquee_, std::nullopt);
@@ -3156,6 +3374,7 @@ void App::finishGesture() {
         }
     }
     if (previous == Gesture::moveSelection) movePasteOrigin_.reset();
+    drawingSelection_.reset();
     if (previous == Gesture::resizeSprite) {
         if (frame.finishResize()) updateTitle();
         beforeResizeSelection_.reset();
@@ -3174,13 +3393,27 @@ void App::updateSelection(Point end) {
                          std::max(selectionStart_.x, end.x) + 1, std::max(selectionStart_.y, end.y) + 1, tool_ == ellipse};
 }
 
+std::optional<Selection> App::drawingSelection() const {
+    const auto& frame = tab().frame();
+    if (!frame.selection || (!brushMirrorH_ && !brushMirrorV_)) return frame.selection;
+    const auto& sprite = frame.editor.sprite();
+    auto result = frame.selection->clippedTo(sprite.width, sprite.height);
+    if (!result) return frame.selection;
+    for (int copy = 1; result && copy < 4; ++copy) {
+        if (((copy & 1) && !brushMirrorH_) || ((copy & 2) && !brushMirrorV_)) continue;
+        const auto reflected = frame.selection->reflected(sprite.width, sprite.height, copy & 1, copy & 2);
+        result = result->combinedWith(reflected, false, sprite.width, sprite.height);
+    }
+    return result;
+}
+
 void App::updateShape(Point end) {
     const bool ellipseShape = tool_ == circleOutline || tool_ == circleFilled;
     const Selection next = shapeBounds(selectionStart_, end, ellipseShape, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
     if (shapePreview_ && sameSelection(*shapePreview_, next)) return;
     shapePreview_ = next;
     tab().frame().editor.previewShape(next, tool_ == circleFilled || tool_ == rectangleFilled, strokeColor_,
-                                     tab().frame().selection ? &*tab().frame().selection : nullptr);
+                                     drawingSelection_ ? &*drawingSelection_ : nullptr, brushMirrorH_, brushMirrorV_);
 }
 
 void App::rememberSelection() {
@@ -3240,7 +3473,7 @@ void App::positionPaste(Point center) {
     };
     if (pasteOrigin_ && pasteOrigin_->x == origin.x && pasteOrigin_->y == origin.y) return;
     pasteOrigin_ = origin;
-    frame.editor.previewPaste(*pendingPaste_, origin);
+    frame.editor.previewPaste(*pendingPaste_, origin, brushMirrorH_, brushMirrorV_);
     frame.selection = pendingPaste_->shape.translated(origin);
     invalidate(true);
 }
@@ -3249,7 +3482,7 @@ void App::finishPaste(bool commit) {
     auto& frame = tab().frame();
     if (commit) {
         if (frame.editor.finishEdit()) updateTitle();
-        floatingPaste_ = FloatingPaste{std::move(*pasteBackground_), *pendingPaste_, *pasteOrigin_};
+        floatingPaste_ = FloatingPaste{std::move(*pasteBackground_), *pendingPaste_, *pasteOrigin_, brushMirrorH_, brushMirrorV_};
         const auto& sprite = frame.editor.sprite();
         frame.selection = frame.selection->clippedTo(sprite.width, sprite.height);
         rememberSelection();
@@ -3275,12 +3508,12 @@ void App::transformSelection(SelectionTransform transform, int degrees) {
     if (floatingPaste_) {
         auto result = transformPaste(*floatingPaste_, transform, degrees);
         if (result) {
-            frame.editor.previewPasteOn(result->background, result->pixels, result->origin);
+            frame.editor.previewPasteOn(result->background, result->pixels, result->origin, result->mirrorH, result->mirrorV);
             frame.selection = result->pixels.shape.translated(result->origin);
             floatingPaste_ = std::move(result);
         }
     } else {
-        frame.selection = frame.editor.transformSelection(*frame.selection, transform, degrees);
+        frame.selection = frame.editor.transformSelection(*frame.selection, transform, degrees, brushMirrorH_, brushMirrorV_);
     }
     if (frame.editor.finishEdit()) updateTitle();
     layoutTools();
@@ -3289,6 +3522,16 @@ void App::transformSelection(SelectionTransform transform, int degrees) {
 }
 
 void App::perform(Action action, PointerButton button) {
+    if (action == deselect && geometryDraft_) {
+        geometryDraft_.reset(); notice_ = L"Géométrie annulée."; invalidate(); return;
+    }
+    if (action == deselect && gesture_ == Gesture::geometryVertex) {
+        tab().frame().editor.cancelEdit(); geometryDrag_.reset(); gesture_ = Gesture::idle;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        invalidate(true); return;
+    }
+    if ((action >= firstLayer && action < firstLayer + 5) || action == addLayer || action == deleteLayer || action == undo || action == redo)
+        geometryDraft_.reset();
     if (action != recenterSprite) stopFocusAnimation();
     if (action != deleteSelection) frameKeyboardFocus_ = false;
     setFileHover({});
@@ -3302,7 +3545,7 @@ void App::perform(Action action, PointerButton button) {
         action != mirrorHorizontal && action != mirrorVertical && action != brushMirrorH && action != brushMirrorV && action != toggleSpritePreviews && action != recenterSprite &&
         action != zoomIn && action != zoomOut && action != zoomActual && action != deselect && action != copySelection && action != applySelectionScale &&
         action != toggleLoop && action != fpsDown && action != fpsUp &&
-        action != fileMenu && action != toolsMenu && !(action >= brush && action <= lineTool)) {
+        action != fileMenu && action != toolsMenu && !(action >= brush && action <= geometryTool)) {
         floatingPaste_.reset();
     }
     if (action == deselect && gesture_ == Gesture::selection) {
@@ -3422,7 +3665,7 @@ void App::perform(Action action, PointerButton button) {
         invalidate();
         return;
     }
-    if (action >= brush && action <= lineTool) {
+    if (action >= brush && action <= geometryTool) {
         if (!enabled(action)) return;
         setTool(action);
         notice_.clear();
@@ -3439,8 +3682,15 @@ void App::perform(Action action, PointerButton button) {
     case gridToggleSnap: grid_.snap = !grid_.snap; break;
     case gridPanel: break;
     case toggleShiftColor: shiftColorEnabled_ = !shiftColorEnabled_; break;
-    case brushMirrorH: brushMirrorH_ = !brushMirrorH_; break;
-    case brushMirrorV: brushMirrorV_ = !brushMirrorV_; break;
+    case brushMirrorH:
+    case brushMirrorV:
+        if (action == brushMirrorH) brushMirrorH_ = !brushMirrorH_;
+        else brushMirrorV_ = !brushMirrorV_;
+        if (geometryDraft_) { geometryDraft_->mirrorH = brushMirrorH_; geometryDraft_->mirrorV = brushMirrorV_; }
+        if (pendingPaste_ && pasteOrigin_)
+            tab().frame().editor.previewPaste(*pendingPaste_, *pasteOrigin_, brushMirrorH_, brushMirrorV_);
+        invalidate(true);
+        break;
     case toggleCenter: grid_.center = !grid_.center; invalidate(); break;
     case addFrame: {
         if (!tab().animation) break;
@@ -3597,6 +3847,7 @@ void App::perform(Action action, PointerButton button) {
         break;
     }
     case refreshFolder: refreshFiles(); break;
+    case favoriteFolders: showFavoriteFolders(); break;
     case choosePrimary: pickColor(false); break;
     case chooseSecondary: pickColor(true); break;
     case brushSmaller: --strokeSettings().size; break;
@@ -3689,13 +3940,22 @@ std::vector<fs::path> App::fileDialog(FileMode mode) const {
         if (mode == FileMode::spriteFolder) {
             dialog->SetTitle(translate(L"Créer le dossier du sprite").c_str());
             dialog->SetFileName(tab().name().c_str());
-        }
-        if (!folder && mode != FileMode::spriteFolder) {
-            const COMDLG_FILTERSPEC types[]{{L"Image PNG (*.png)", L"*.png"}};
+        } else if (mode == FileMode::open) {
+            const COMDLG_FILTERSPEC types[]{
+                {L"Images (*.png;*.jpeg;*.jpg;*.webp)", L"*.png;*.jpeg;*.jpg;*.webp"},
+                {L"PNG (*.png)", L"*.png"},
+                {L"JPEG (*.jpeg;*.jpg)", L"*.jpeg;*.jpg"},
+                {L"WebP (*.webp)", L"*.webp"}
+            };
             hr = dialog->SetFileTypes(static_cast<UINT>(std::size(types)), types);
-            if (SUCCEEDED(hr) && saving) hr = dialog->SetDefaultExtension(L"png");
-            if (SUCCEEDED(hr) && saving) {
-                const std::wstring name = tab().path.empty() ? L"sprite.png" : tab().path.filename().native();
+            if (SUCCEEDED(hr)) hr = dialog->SetFileTypeIndex(1);
+        } else if (mode == FileMode::save) {
+            const COMDLG_FILTERSPEC pngType{L"PNG (*.png)", L"*.png"};
+            hr = dialog->SetFileTypes(1, &pngType);
+            if (SUCCEEDED(hr)) hr = dialog->SetDefaultExtension(L"png");
+            if (SUCCEEDED(hr)) {
+                auto name = tab().path.empty() ? fs::path(L"sprite.png") : tab().path.filename();
+                if (_wcsicmp(name.extension().c_str(), L".png") != 0) name.replace_extension(L".png");
                 hr = dialog->SetFileName(name.c_str());
             }
         }
@@ -3734,7 +3994,7 @@ std::vector<fs::path> App::fileDialog(FileMode mode) const {
     return paths;
 }
 
-void App::addDocument(Sprite sprite, fs::path path) {
+void App::addDocument(SpriteFrame frame) {
     const bool reuseBlank = tabs_.size() == 1 && tab().path.empty() && tab().untitled == 0 &&
                             !tab().dirty() && !tab().frame().editor.canUndo() && !tab().frame().editor.canRedo();
     if (!reuseBlank) {
@@ -3742,16 +4002,15 @@ void App::addDocument(Sprite sprite, fs::path path) {
         activeTab_ = tabs_.size() - 1;
     }
     tab().animation = false;
-    tab().frame().editor.reset(std::move(sprite));
-    tab().frame().selectionRevisions.clear();
-    tab().path = std::move(path);
+    tab().path = frame.path;
+    tab().frame() = std::move(frame);
     tab().untitled = tab().path.empty() ? nextUntitled_++ : 0;
-    tab().frame().selection.reset();
     activateTab(activeTab_);
     setFitZoom();
 }
 
 void App::activateTab(std::size_t index) {
+    geometryDraft_.reset();
     stopFocusAnimation();
     if (pendingPaste_) finishPaste(true);
     floatingPaste_.reset();
@@ -3835,7 +4094,9 @@ void App::newDocument(const std::optional<fs::path>& destination) {
             refreshFiles();
             return;
         }
-        addDocument(std::move(*blank), {});
+        SpriteFrame frame;
+        frame.editor.reset(std::move(*blank));
+        addDocument(std::move(frame));
         tab().animation = true;
         tab().frame().path = L"0.png";
         layout(); updateTitle(); invalidate(true);
@@ -3843,8 +4104,11 @@ void App::newDocument(const std::optional<fs::path>& destination) {
 }
 
 void App::loadDocument(const fs::path& path) {
+    const auto reader = imageReaderForPath(path);
+    if (!reader) { alert(L"Choisissez un fichier PNG, JPEG ou WebP."); return; }
+    const bool png = reader == readPng;
     const auto stem = path.stem().native();
-    if (isAnimationFolder(path.parent_path()) && !stem.empty() && std::all_of(stem.begin(), stem.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+    if (png && isAnimationFolder(path.parent_path()) && !stem.empty() && std::all_of(stem.begin(), stem.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
         loadAnimation(path.parent_path());
         const auto frame = std::find_if(tab().frames.begin(), tab().frames.end(), [&](const SpriteFrame& item) { return samePath(item.path, path); });
         if (tab().animation && samePath(tab().path, path.parent_path()) && frame != tab().frames.end()) selectFrame(static_cast<std::size_t>(frame - tab().frames.begin()));
@@ -3860,16 +4124,14 @@ void App::loadDocument(const fs::path& path) {
     }
     Sprite loaded;
     std::wstring error;
-    if (!readPng(path, loaded, error)) {
+    if (!reader(path, loaded, error)) {
         alert(error);
         return;
     }
     SpriteFrame frame;
     frame.editor.reset(std::move(loaded)); frame.path = path;
-    if (!readFrameLayers(frame, error)) { alert(error); return; }
-    addDocument(Sprite(), path);
-    tab().frames[0] = std::move(frame);
-    layout(); invalidate(true);
+    if (png && !readFrameLayers(frame, error)) { alert(error); return; }
+    addDocument(std::move(frame));
 }
 
 void App::loadAnimation(const fs::path& path) {
@@ -3938,6 +4200,7 @@ void App::refreshAnimation() {
 }
 
 void App::selectFrame(std::size_t index) {
+    geometryDraft_.reset();
     stopFocusAnimation();
     frameKeyboardFocus_ = false;
     if (pendingPaste_) finishPaste(true);
@@ -4033,7 +4296,7 @@ void App::saveAllDocuments() {
 bool App::saveDocument(bool saveCopy) {
     if (tab().animation) return saveAnimation(saveCopy);
     auto path = tab().path;
-    if (saveCopy || path.empty()) {
+    if (saveCopy || _wcsicmp(path.extension().c_str(), L".png") != 0) {
         auto paths = fileDialog(FileMode::save);
         if (paths.empty()) return false;
         path = std::move(paths.front());
@@ -4052,7 +4315,9 @@ bool App::saveDocument(bool saveCopy) {
         return false;
     }
     tab().path = path;
+    tab().frame().path = path;
     tab().frame().markSaved();
+    tab().framesChanged = false;
     notice_ = L"Sprite enregistré dans " + path.filename().native() + L".";
     updateTitle();
     refreshFiles();
@@ -4072,12 +4337,14 @@ bool App::saveAnimation(bool saveCopy) {
         if (paths.empty()) return false;
         folder = paths.front();
     }
-    const bool newFolder = firstSave || saveCopy;
+    std::error_code folderError;
+    const bool missingFolder = !firstSave && !saveCopy && !fs::exists(folder, folderError) && !folderError;
+    const bool newFolder = firstSave || saveCopy || missingFolder;
     if (newFolder) {
         if (!isAnimationFolder(folder)) { alert(L"Le nom du dossier doit commencer par spr_."); return false; }
         if (const auto other = findDocument(folder); other && *other != activeTab_) { alert(L"Ce sprite est déjà ouvert."); return false; }
         std::error_code ec;
-        if (!fs::create_directory(folder, ec)) {
+        if (!(missingFolder ? fs::create_directories(folder, ec) : fs::create_directory(folder, ec))) {
             alert(L"Impossible de créer le dossier : choisissez un nom de sprite qui n’existe pas encore."); return false;
         }
     }
@@ -4132,6 +4399,48 @@ bool App::saveAnimation(bool saveCopy) {
     tab().framesChanged = false;
     notice_ = saved || deleted ? L"Sprite enregistré dans " + folder.filename().native() + L"." : L"Sprite déjà enregistré.";
     updateTitle(); refreshFiles(); invalidate(); return true;
+}
+
+void App::showFavoriteFolders() {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const auto current = std::find_if(favoriteFolders_.begin(), favoriteFolders_.end(), [&](const fs::path& path) { return samePath(path, folder_); });
+    const bool isFavorite = current != favoriteFolders_.end();
+    const auto addLabel = translate(isFavorite ? L"Retirer le dossier actuel des favoris" : L"Ajouter le dossier actuel aux favoris");
+    AppendMenuW(menu, MF_STRING | (folder_.empty() ? MF_GRAYED : 0), 1, addLabel.c_str());
+    if (!favoriteFolders_.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        HMENU removeMenu = CreatePopupMenu();
+        for (std::size_t i = 0; i < favoriteFolders_.size() && i < 1000; ++i) {
+            std::wstring label;
+            for (const wchar_t ch : favoriteFolders_[i].native()) { label.push_back(ch); if (ch == L'&') label.push_back(ch); }
+            AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(100 + i), label.c_str());
+            if (removeMenu) AppendMenuW(removeMenu, MF_STRING, static_cast<UINT_PTR>(1100 + i), label.c_str());
+        }
+        if (removeMenu) {
+            const auto removeLabel = translate(L"Retirer un favori");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(removeMenu), removeLabel.c_str());
+        }
+    }
+    RECT anchor{};
+    for (const auto& button : buttons_) if (button.action == favoriteFolders) { anchor = button.rect; break; }
+    POINT point{anchor.left, anchor.bottom};
+    ClientToScreen(hwnd_, &point);
+    const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    if (command == 1 || (command >= 1100 && static_cast<std::size_t>(command - 1100) < favoriteFolders_.size())) {
+        auto updated = favoriteFolders_;
+        if (command >= 1100) updated.erase(updated.begin() + (command - 1100));
+        else if (isFavorite) updated.erase(updated.begin() + (current - favoriteFolders_.begin()));
+        else if (updated.size() < 1000) updated.push_back(folder_);
+        if (!saveFavoriteFolders(updated)) { alert(L"Impossible d’enregistrer les dossiers favoris."); return; }
+        favoriteFolders_ = std::move(updated);
+    } else if (command >= 100 && command < 1100 && static_cast<std::size_t>(command - 100) < favoriteFolders_.size()) {
+        const auto path = favoriteFolders_[command - 100];
+        std::error_code error;
+        if (!fs::is_directory(path, error)) { alert(L"Dossier inaccessible"); return; }
+        setFolder(path);
+    }
 }
 
 void App::setFolder(fs::path path) {
@@ -4813,21 +5122,19 @@ void App::performFolderAction(unsigned command, const std::optional<FolderEntry>
     const auto prompt = sources.size() == 1 ? L"Placer « " + entry->name + L" » dans la corbeille ?" :
         L"Placer les " + std::to_wstring(sources.size()) + L" éléments sélectionnés dans la corbeille ?";
     if (MessageBoxW(hwnd_, translate(prompt).c_str(), appName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-    for (std::size_t i = tabs_.size(); i > 0; --i) {
-        const auto& doc = tabs_[i - 1];
-        const bool affected = std::any_of(sources.begin(), sources.end(), [&](const fs::path& source) {
-            return pathInside(doc.path, source) || std::any_of(doc.frames.begin(), doc.frames.end(),
-                [&](const SpriteFrame& frame) { return pathInside(frame.path, source); });
-        });
-        if (!affected) continue;
-        const auto before = doc.path;
-        closeDocument(i - 1);
-        if (!before.empty() && std::any_of(tabs_.begin(), tabs_.end(), [&](const DocumentTab& tab) { return samePath(tab.path, before); })) return;
-    }
+    if (pendingPaste_) finishPaste(true);
     for (const auto& source : sources) {
         const bool directory = (GetFileAttributesW(source.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0;
         std::wstring error;
         if (!recycleSpritePath(hwnd_, source, error)) { alert(error); refreshFiles(); return; }
+        for (auto& doc : tabs_) {
+            const bool documentRemoved = !doc.path.empty() && pathInside(doc.path, source);
+            if (documentRemoved) doc.framesChanged = true;
+            for (auto& frame : doc.frames) {
+                if (documentRemoved || (!frame.path.empty() && pathInside(frame.path, source))) frame.layersChanged = true;
+            }
+        }
+        updateTitle();
         if (!directory && _wcsicmp(source.extension().c_str(), L".png") == 0) {
             const auto layers = source.parent_path() / L".spriteeditor" / source.filename();
             if (!recycleSpritePath(hwnd_, layers, error)) { alert(error); refreshFiles(); return; }
@@ -5098,6 +5405,7 @@ LRESULT App::message(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_CREATE: {
         dpi_ = GetDpiForWindow(hwnd_);
+        DragAcceptFiles(hwnd_, TRUE);
         dropperCursor_ = createDropperCursor(GetSystemMetricsForDpi(SM_CXCURSOR, dpi_));
         grabCursor_ = createGrabCursor(GetSystemMetricsForDpi(SM_CXCURSOR, dpi_));
         applyTheme();
@@ -5135,6 +5443,7 @@ LRESULT App::message(UINT message, WPARAM wParam, LPARAM lParam) {
         setFitZoom();
         std::wstring exe(32768, L'\0');
         const auto length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        favoriteFolders_ = savedFavoriteFolders();
         if (const auto saved = savedWorkingFolder()) {
             setFolder(*saved);
         } else if (length > 0 && length < exe.size()) {
@@ -5308,11 +5617,46 @@ LRESULT App::message(UINT message, WPARAM wParam, LPARAM lParam) {
         invalidate();
         return 0;
     case WM_KEYDOWN:
+        if (gesture_ == Gesture::idle && !pendingPaste_ && tab().frame().selection &&
+            !layerKeyboardFocus_ && !frameKeyboardFocus_ &&
+            !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+            (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN)) {
+            auto& frame = tab().frame();
+            const Point offset{(wParam == VK_RIGHT) - (wParam == VK_LEFT), (wParam == VK_DOWN) - (wParam == VK_UP)};
+            const auto previous = *frame.selection;
+            const auto revision = frame.editor.revision();
+            frame.editor.beginEdit();
+            if (floatingPaste_) {
+                floatingPaste_->origin.x += offset.x; floatingPaste_->origin.y += offset.y;
+                floatingPaste_->mirrorH |= brushMirrorH_; floatingPaste_->mirrorV |= brushMirrorV_;
+                frame.editor.previewPasteOn(floatingPaste_->background, floatingPaste_->pixels, floatingPaste_->origin,
+                                            floatingPaste_->mirrorH, floatingPaste_->mirrorV);
+            } else frame.editor.moveSelection(previous, offset, brushMirrorH_, brushMirrorV_);
+            frame.selection = previous.translated(offset);
+            if (frame.editor.finishEdit()) {
+                if (frame.selectionRevisions.size() > 128) frame.selectionRevisions.clear();
+                frame.selectionRevisions[revision] = previous;
+                frame.selectionRevisions[frame.editor.revision()] = frame.selection;
+                updateTitle();
+            }
+            const auto& sprite = frame.editor.sprite();
+            if (frame.selection->left >= sprite.width || frame.selection->top >= sprite.height ||
+                frame.selection->right <= 0 || frame.selection->bottom <= 0) {
+                frame.selection.reset(); floatingPaste_.reset(); layoutTools();
+            }
+            invalidate(true); return 0;
+        }
+        [[fallthrough]];
     case WM_KEYUP:
         if (wParam == VK_SHIFT && gesture_ == Gesture::shape) {
             POINT cursor{}; GetCursorPos(&cursor); ScreenToClient(hwnd_, &cursor);
             if (const auto pixel = canvasPixel(cursor, true)) { updateShape(*pixel); invalidate(true); }
         }
+        if (wParam == VK_SHIFT && gesture_ == Gesture::line) {
+            POINT cursor{}; GetCursorPos(&cursor); ScreenToClient(hwnd_, &cursor);
+            pointerMove(cursor);
+        }
+        if (wParam == VK_SHIFT && geometryDraft_) invalidate();
         if (wParam == VK_CONTROL) {
             POINT cursor{};
             if (GetCursorPos(&cursor)) {
@@ -5325,11 +5669,14 @@ LRESULT App::message(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSEWHEEL: {
         POINT cursor = point;
         ScreenToClient(hwnd_, &cursor);
-        if (inside(canvas_, cursor) && !insideSpritePreviews(cursor) && gesture_ == Gesture::idle) {
+        if (inside(canvas_, cursor) && (gesture_ == Gesture::idle || gesture_ == Gesture::selection)) {
             wheelRemainder_ += GET_WHEEL_DELTA_WPARAM(wParam);
             const int steps = wheelRemainder_ / WHEEL_DELTA;
             wheelRemainder_ %= WHEEL_DELTA;
-            if (steps) setZoom(canvas_view::stepZoom(tab().zoom, steps, (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0), cursor);
+            if (steps) {
+                setZoom(canvas_view::stepZoom(tab().zoom, steps, (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0), cursor);
+                if (gesture_ == Gesture::selection) pointerMove(cursor);
+            }
         } else if (inside(toolsPanel_, cursor) && gesture_ == Gesture::idle) {
             scrollTools(toolsScroll_ - MulDiv(GET_WHEEL_DELTA_WPARAM(wParam), dp(42), WHEEL_DELTA));
         } else if (tab().animation && inside(timeline_, cursor) && gesture_ == Gesture::idle) {
@@ -5365,6 +5712,34 @@ LRESULT App::message(UINT message, WPARAM wParam, LPARAM lParam) {
             return TRUE;
         }
         break;
+    case WM_DROPFILES: {
+        const auto drop = reinterpret_cast<HDROP>(wParam);
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        std::vector<fs::path> paths;
+        for (UINT i = 0; i < count; ++i) {
+            const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+            if (!length) continue;
+            std::wstring name(static_cast<std::size_t>(length) + 1, L'\0');
+            if (!DragQueryFileW(drop, i, name.data(), length + 1)) continue;
+            name.resize(length);
+            fs::path path(name);
+            std::error_code ec;
+            if (imageReaderForPath(path) && fs::is_regular_file(path, ec))
+                paths.push_back(std::move(path));
+        }
+        DragFinish(drop);
+        if (paths.empty()) {
+            alert(L"Déposez un ou plusieurs fichiers PNG, JPEG ou WebP.");
+            return 0;
+        }
+        if (layerRename_ && !finishLayerRename(true, false)) return 0;
+        if (tabRename_ && !finishTabRename(true, false)) return 0;
+        if (inlineRename_ && !finishInlineRename(true, false)) return 0;
+        finishGesture();
+        if (pendingPaste_) finishPaste(true);
+        for (const auto& path : paths) loadDocument(path);
+        return 0;
+    }
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
         if (gesture_ != Gesture::idle || pressed_ != none || pressedTab_ || pressedFrame_ || dragLayer_) finishGesture();
@@ -5512,7 +5887,8 @@ int App::run() {
         if (event.message == WM_MOUSEWHEEL) {
             POINT cursor{GET_X_LPARAM(event.lParam), GET_Y_LPARAM(event.lParam)};
             ScreenToClient(hwnd_, &cursor);
-            if (event.hwnd == list_ && (inside(canvas_, cursor) || inside(toolsPanel_, cursor) || inside(timeline_, cursor))) {
+            if (event.hwnd != window && IsChild(window, event.hwnd) &&
+                (inside(canvas_, cursor) || inside(toolsPanel_, cursor) || inside(timeline_, cursor))) {
                 SendMessageW(window, event.message, event.wParam, event.lParam);
                 continue;
             }

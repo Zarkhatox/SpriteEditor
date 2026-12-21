@@ -20,6 +20,8 @@ struct Point {
 using SelectionMask = std::vector<std::uint8_t>;
 
 Point snapToGrid(Point point, int cellWidth, int cellHeight);
+Point constrainLineDirection(Point start, Point end);
+Point constrainLineToSprite(Point start, Point end, int width, int height);
 
 struct Selection {
     int left;
@@ -33,9 +35,19 @@ struct Selection {
     std::optional<Selection> clippedTo(int width, int height) const;
     std::optional<Selection> combinedWith(const Selection& area, bool subtract, int width, int height) const;
     Selection translated(Point offset) const;
+    Selection reflected(int width, int height, bool horizontal, bool vertical) const;
 };
 
 Selection shapeBounds(Point start, Point end, bool ellipse, bool constrainCircle);
+
+struct Sprite;
+struct Geometry {
+    std::vector<Point> vertices;
+    Pixel color = 0xff000000;
+    bool mirrorH = false, mirrorV = false;
+};
+
+Sprite rasterizeGeometry(int width, int height, const Geometry& geometry);
 
 enum class BrushShape { round, square };
 
@@ -73,6 +85,7 @@ struct FloatingPaste {
     Sprite background;
     SelectionPixels pixels;
     Point origin;
+    bool mirrorH = false, mirrorV = false;
 };
 
 std::optional<FloatingPaste> transformPaste(const FloatingPaste& paste, SelectionTransform transform, int degrees = 0);
@@ -99,16 +112,17 @@ public:
     void markSaved() { savedRevision_ = revision_; }
 
     bool line(Point from, Point to, Pixel color, const Selection* selection, Brush brush = {}, bool erase = false, bool mirrorH = false, bool mirrorV = false, std::optional<int> hueShift = {});
-    void previewLine(Point from, Point to, Pixel color, const Selection* selection, Brush brush = {});
-    bool fill(Point start, Pixel color, const Selection* selection);
-    bool replace(Point start, Pixel color);
+    void previewImage(const Sprite& image);
+    void previewLine(Point from, Point to, Pixel color, const Selection* selection, Brush brush = {}, bool mirrorH = false, bool mirrorV = false);
+    bool fill(Point start, Pixel color, const Selection* selection, bool mirrorH = false, bool mirrorV = false);
+    bool replace(Point start, Pixel color, bool mirrorH = false, bool mirrorV = false);
     bool clear(const Selection& selection);
     void previewResize(int width, int height, Point offset = {});
-    void previewPaste(const SelectionPixels& pixels, Point origin);
-    void previewPasteOn(const Sprite& background, const SelectionPixels& pixels, Point origin);
-    void moveSelection(const Selection& selection, Point offset);
-    std::optional<Selection> transformSelection(const Selection& selection, SelectionTransform transform, int degrees = 0);
-    void previewShape(const Selection& shape, bool filled, Pixel color, const Selection* selection);
+    void previewPaste(const SelectionPixels& pixels, Point origin, bool mirrorH = false, bool mirrorV = false);
+    void previewPasteOn(const Sprite& background, const SelectionPixels& pixels, Point origin, bool mirrorH = false, bool mirrorV = false);
+    void moveSelection(const Selection& selection, Point offset, bool mirrorH = false, bool mirrorV = false);
+    std::optional<Selection> transformSelection(const Selection& selection, SelectionTransform transform, int degrees = 0, bool mirrorH = false, bool mirrorV = false);
+    void previewShape(const Selection& shape, bool filled, Pixel color, const Selection* selection, bool mirrorH = false, bool mirrorV = false);
     bool outline(int thickness, Pixel color);
 
 private:
@@ -122,6 +136,7 @@ private:
     };
 
     bool paint(Point point, Pixel color, const Selection* selection, bool erase = false, bool stroke = false, std::optional<int> hueShift = {});
+    bool paintMirrored(Point point, Pixel color, const Selection* selection, bool erase, bool mirrorH, bool mirrorV, std::optional<int> hueShift = {});
     bool stamp(Point point, Pixel color, const Selection* selection, Brush brush, bool erase, bool mirrorH, bool mirrorV, std::optional<int> hueShift);
     bool restore(std::deque<State>& from, std::deque<State>& to);
 

@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <utility>
 
 using Microsoft::WRL::ComPtr;
@@ -23,15 +24,15 @@ HRESULT makeFactory(ComPtr<IWICImagingFactory>& factory) {
                             IID_PPV_ARGS(factory.GetAddressOf()));
 }
 
-HRESULT openPng(const std::filesystem::path& path, ComPtr<IWICImagingFactory>& factory,
-                ComPtr<IWICBitmapFrameDecode>& frame, UINT& width, UINT& height) {
+HRESULT openImage(const std::filesystem::path& path, const GUID& expectedFormat, ComPtr<IWICImagingFactory>& factory,
+                  ComPtr<IWICBitmapFrameDecode>& frame, UINT& width, UINT& height) {
     ComPtr<IWICBitmapDecoder> decoder;
     HRESULT hr = makeFactory(factory);
     if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
                                                                WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf());
     GUID format{};
     if (SUCCEEDED(hr)) hr = decoder->GetContainerFormat(&format);
-    if (SUCCEEDED(hr) && format != GUID_ContainerFormatPng) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
+    if (SUCCEEDED(hr) && format != expectedFormat) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.GetAddressOf());
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     return hr;
@@ -79,19 +80,18 @@ HRESULT encode(const std::filesystem::path& path, const Sprite& sprite) {
     return hr;
 }
 
-} // namespace
-
-bool readPng(const std::filesystem::path& path, Sprite& sprite, std::wstring& error) {
+bool readImage(const std::filesystem::path& path, Sprite& sprite, std::wstring& error,
+               const GUID& format, const wchar_t* formatError, const wchar_t* openError) {
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmapFrameDecode> frame;
     UINT width = 0;
     UINT height = 0;
-    HRESULT hr = openPng(path, factory, frame, width, height);
+    HRESULT hr = openImage(path, format, factory, frame, width, height);
     if (hr == WINCODEC_ERR_UNKNOWNIMAGEFORMAT) {
-        error = L"Ce fichier n’est pas une image PNG.";
+        error = formatError;
         return false;
     }
-    if (FAILED(hr)) return fail(error, L"Impossible d’ouvrir le PNG", hr);
+    if (FAILED(hr)) return fail(error, openError, hr);
     if (width == 0 || height == 0 || width > maxSpriteSize || height > maxSpriteSize) {
         error = L"Le sprite doit mesurer entre 1 et 16 384 pixels sur chaque côté.";
         return false;
@@ -109,6 +109,32 @@ bool readPng(const std::filesystem::path& path, Sprite& sprite, std::wstring& er
     }
 }
 
+} // namespace
+
+bool readPng(const std::filesystem::path& path, Sprite& sprite, std::wstring& error) {
+    return readImage(path, sprite, error, GUID_ContainerFormatPng,
+                     L"Ce fichier n’est pas une image PNG.", L"Impossible d’ouvrir le PNG");
+}
+
+bool readJpeg(const std::filesystem::path& path, Sprite& sprite, std::wstring& error) {
+    return readImage(path, sprite, error, GUID_ContainerFormatJpeg,
+                     L"Ce fichier n’est pas une image JPEG.", L"Impossible d’ouvrir le JPEG");
+}
+
+bool readWebp(const std::filesystem::path& path, Sprite& sprite, std::wstring& error) {
+    return readImage(path, sprite, error, GUID_ContainerFormatWebp,
+                     L"Impossible de lire ce WebP. Vérifiez le fichier et le codec WebP de Windows.",
+                     L"Impossible d’ouvrir le WebP");
+}
+
+ImageReader imageReaderForPath(const std::filesystem::path& path) {
+    const auto extension = path.extension();
+    if (_wcsicmp(extension.c_str(), L".png") == 0) return readPng;
+    if (_wcsicmp(extension.c_str(), L".jpeg") == 0 || _wcsicmp(extension.c_str(), L".jpg") == 0) return readJpeg;
+    if (_wcsicmp(extension.c_str(), L".webp") == 0) return readWebp;
+    return nullptr;
+}
+
 std::optional<PngThumbnail> readPngThumbnail(const std::filesystem::path& path, unsigned maxSide) {
     if (maxSide == 0) return {};
     maxSide = std::min(maxSide, static_cast<unsigned>(maxSpriteSize));
@@ -116,7 +142,7 @@ std::optional<PngThumbnail> readPngThumbnail(const std::filesystem::path& path, 
     ComPtr<IWICBitmapFrameDecode> frame;
     UINT width = 0;
     UINT height = 0;
-    HRESULT hr = openPng(path, factory, frame, width, height);
+    HRESULT hr = openImage(path, GUID_ContainerFormatPng, factory, frame, width, height);
     if (FAILED(hr) || width == 0 || height == 0) return {};
 
     const UINT longSide = std::max(width, height);

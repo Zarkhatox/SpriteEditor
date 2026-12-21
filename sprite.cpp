@@ -17,6 +17,28 @@ Point snapToGrid(Point point, int cellWidth, int cellHeight) {
     return {nearest(point.x, cellWidth), nearest(point.y, cellHeight)};
 }
 
+Point constrainLineDirection(Point start, Point end) {
+    const int dx = end.x - start.x, dy = end.y - start.y;
+    const int ax = std::abs(dx), ay = std::abs(dy);
+    constexpr double diagonalThreshold = 0.414213562373095;
+    if (ay <= ax * diagonalThreshold) return {end.x, start.y};
+    if (ax <= ay * diagonalThreshold) return {start.x, end.y};
+    const int length = (ax + ay + 1) / 2;
+    return {start.x + (dx < 0 ? -length : length), start.y + (dy < 0 ? -length : length)};
+}
+
+Point constrainLineToSprite(Point start, Point end, int width, int height) {
+    end = constrainLineDirection(start, end);
+    const int dx = end.x - start.x, dy = end.y - start.y;
+    int distance = std::max(std::abs(dx), std::abs(dy));
+    if (dx > 0) distance = std::min(distance, width - 1 - start.x);
+    if (dx < 0) distance = std::min(distance, start.x);
+    if (dy > 0) distance = std::min(distance, height - 1 - start.y);
+    if (dy < 0) distance = std::min(distance, start.y);
+    return {start.x + (dx > 0 ? distance : dx < 0 ? -distance : 0),
+            start.y + (dy > 0 ? distance : dy < 0 ? -distance : 0)};
+}
+
 std::optional<Selection> selectColorRegion(const Sprite& image, Point start) {
     if (!image.contains(start)) return {};
     const Pixel target = image.at(start);
@@ -94,6 +116,21 @@ std::optional<Selection> Selection::clippedTo(int width, int height) const {
 
 Selection Selection::translated(Point offset) const {
     return {left + offset.x, top + offset.y, right + offset.x, bottom + offset.y, ellipse, mask};
+}
+
+Selection Selection::reflected(int width, int height, bool horizontal, bool vertical) const {
+    Selection result{horizontal ? width - right : left, vertical ? height - bottom : top,
+                     horizontal ? width - left : right, vertical ? height - top : bottom, ellipse};
+    if (mask && (horizontal || vertical)) {
+        const int w = right - left, h = bottom - top;
+        auto reflectedMask = std::make_shared<SelectionMask>(mask->size());
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                (*reflectedMask)[static_cast<std::size_t>(y) * w + x] =
+                    (*mask)[static_cast<std::size_t>(vertical ? h - 1 - y : y) * w + (horizontal ? w - 1 - x : x)];
+        result.mask = std::move(reflectedMask);
+    } else result.mask = mask;
+    return result;
 }
 
 std::optional<Selection> Selection::combinedWith(const Selection& area, bool subtract, int width, int height) const {
@@ -311,16 +348,21 @@ bool Editor::paint(Point point, Pixel color, const Selection* selection, bool er
     return true;
 }
 
+bool Editor::paintMirrored(Point point, Pixel color, const Selection* selection, bool erase, bool mirrorH, bool mirrorV, std::optional<int> hueShift) {
+    bool changed = paint(point, color, selection, erase, true, hueShift);
+    if (mirrorH) changed |= paint({image_.width - 1 - point.x, point.y}, color, selection, erase, true, hueShift);
+    if (mirrorV) changed |= paint({point.x, image_.height - 1 - point.y}, color, selection, erase, true, hueShift);
+    if (mirrorH && mirrorV) changed |= paint({image_.width - 1 - point.x, image_.height - 1 - point.y}, color, selection, erase, true, hueShift);
+    return changed;
+}
+
 bool Editor::stamp(Point point, Pixel color, const Selection* selection, Brush brush, bool erase, bool mirrorH, bool mirrorV, std::optional<int> hueShift) {
     const auto area = brush.footprint(point);
     bool changed = false;
     for (int y = std::max(0, area.top); y < std::min(image_.height, area.bottom); ++y) {
         for (int x = std::max(0, area.left); x < std::min(image_.width, area.right); ++x) {
             if (!area.contains(x, y)) continue;
-            changed |= paint({x, y}, color, selection, erase, true, hueShift);
-            if (mirrorH) changed |= paint({image_.width - 1 - x, y}, color, selection, erase, true, hueShift);
-            if (mirrorV) changed |= paint({x, image_.height - 1 - y}, color, selection, erase, true, hueShift);
-            if (mirrorH && mirrorV) changed |= paint({image_.width - 1 - x, image_.height - 1 - y}, color, selection, erase, true, hueShift);
+            changed |= paintMirrored({x, y}, color, selection, erase, mirrorH, mirrorV, hueShift);
         }
     }
     return changed;
@@ -343,21 +385,58 @@ bool Editor::line(Point from, Point to, Pixel color, const Selection* selection,
     return changed;
 }
 
-void Editor::previewLine(Point from, Point to, Pixel color, const Selection* selection, Brush brush) {
-    if (beforeEdit_.empty()) return;
-    image_.pixels = beforeEdit_;
-    line(from, to, color, selection, brush);
+void Editor::previewImage(const Sprite& image) {
+    if (!beforeEdit_.empty() && image.width == image_.width && image.height == image_.height)
+        image_.pixels = image.pixels;
 }
 
-bool Editor::fill(Point start, Pixel color, const Selection* selection) {
+Sprite rasterizeGeometry(int width, int height, const Geometry& geometry) {
+    Sprite result(width, height);
+    if (geometry.vertices.size() < 3) return result;
+    auto plot = [&](int x, int y) {
+        if (x < 0 || y < 0 || x >= width || y >= height) return;
+        auto put = [&](int px, int py) { result.pixels[static_cast<std::size_t>(py) * width + px] = geometry.color; };
+        put(x, y);
+        if (geometry.mirrorH) put(width - 1 - x, y);
+        if (geometry.mirrorV) put(x, height - 1 - y);
+        if (geometry.mirrorH && geometry.mirrorV) put(width - 1 - x, height - 1 - y);
+    };
+    int minY = height - 1, maxY = 0;
+    for (auto p : geometry.vertices) { minY = std::min(minY, p.y); maxY = std::max(maxY, p.y); }
+    for (int y = std::max(0, minY); y <= std::min(height - 1, maxY); ++y) {
+        std::vector<double> crossings;
+        for (std::size_t i = 0; i < geometry.vertices.size(); ++i) {
+            auto a = geometry.vertices[i], b = geometry.vertices[(i + 1) % geometry.vertices.size()];
+            if ((a.y <= y && b.y > y) || (b.y <= y && a.y > y))
+                crossings.push_back(a.x + (static_cast<double>(y) - a.y) * (b.x - a.x) / (b.y - a.y));
+        }
+        std::sort(crossings.begin(), crossings.end());
+        for (std::size_t i = 1; i < crossings.size(); i += 2)
+            for (int x = std::max(0, static_cast<int>(std::ceil(crossings[i - 1]))); x <= std::min(width - 1, static_cast<int>(std::floor(crossings[i]))); ++x) plot(x, y);
+    }
+    for (std::size_t i = 0; i < geometry.vertices.size(); ++i) {
+        auto a = geometry.vertices[i], b = geometry.vertices[(i + 1) % geometry.vertices.size()];
+        int dx = std::abs(b.x-a.x), dy = -std::abs(b.y-a.y), sx = a.x < b.x ? 1 : -1, sy = a.y < b.y ? 1 : -1, error = dx + dy;
+        for (;;) { plot(a.x, a.y); if (a.x == b.x && a.y == b.y) break; int twice = 2 * error; if (twice >= dy) { error += dy; a.x += sx; } if (twice <= dx) { error += dx; a.y += sy; } }
+    }
+    return result;
+}
+
+void Editor::previewLine(Point from, Point to, Pixel color, const Selection* selection, Brush brush, bool mirrorH, bool mirrorV) {
+    if (beforeEdit_.empty()) return;
+    image_.pixels = beforeEdit_;
+    line(from, to, color, selection, brush, false, mirrorH, mirrorV);
+}
+
+bool Editor::fill(Point start, Pixel color, const Selection* selection, bool mirrorH, bool mirrorV) {
     if (selection && !selection->contains(start.x, start.y)) return false;
     const Pixel target = image_.at(start);
-    if (sourceOver(color, target) == target) return false;
+    if (!mirrorH && !mirrorV && sourceOver(color, target) == target) return false;
     constexpr Point neighbors[] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
     std::vector<Point> pending{start};
     std::vector<std::uint8_t> visited(image_.pixels.size());
     visited[static_cast<std::size_t>(start.y) * image_.width + start.x] = 1;
-    bool changed = paint(start, color, nullptr);
+    bool changed = false;
     for (std::size_t i = 0; i < pending.size(); ++i) {
         const Point current = pending[i];
         for (const Point offset : neighbors) {
@@ -366,19 +445,29 @@ bool Editor::fill(Point start, Pixel color, const Selection* selection) {
             const auto index = static_cast<std::size_t>(next.y) * image_.width + next.x;
             if (visited[index] || image_.at(next) != target) continue;
             visited[index] = 1;
-            changed |= paint(next, color, nullptr);
             pending.push_back(next);
         }
     }
+    for (const Point point : pending) changed |= paintMirrored(point, color, selection, false, mirrorH, mirrorV);
     return changed;
 }
 
-bool Editor::replace(Point start, Pixel color) {
+bool Editor::replace(Point start, Pixel color, bool mirrorH, bool mirrorV) {
     const Pixel target = image_.at(start);
-    const Pixel result = sourceOver(color, target);
-    if (target == result) return false;
-    std::replace(image_.pixels.begin(), image_.pixels.end(), target, result);
-    return true;
+    if (!mirrorH && !mirrorV) {
+        const Pixel result = sourceOver(color, target);
+        if (target == result) return false;
+        std::replace(image_.pixels.begin(), image_.pixels.end(), target, result);
+        return true;
+    }
+    std::vector<std::uint8_t> matches(image_.pixels.size());
+    for (std::size_t i = 0; i < matches.size(); ++i) matches[i] = image_.pixels[i] == target;
+    bool changed = false;
+    for (int y = 0; y < image_.height; ++y)
+        for (int x = 0; x < image_.width; ++x)
+            if (matches[static_cast<std::size_t>(y) * image_.width + x])
+                changed |= paintMirrored({x, y}, color, nullptr, false, mirrorH, mirrorV);
+    return changed;
 }
 
 bool Editor::clear(const Selection& selection) {
@@ -403,45 +492,67 @@ void Editor::previewResize(int width, int height, Point offset) {
     image_ = std::move(resized);
 }
 
-void Editor::previewPaste(const SelectionPixels& pixels, Point origin) {
+void Editor::previewPaste(const SelectionPixels& pixels, Point origin, bool mirrorH, bool mirrorV) {
     if (beforeEdit_.empty()) return;
     Sprite background(image_.width, image_.height);
     background.pixels = beforeEdit_;
-    previewPasteOn(background, pixels, origin);
+    previewPasteOn(background, pixels, origin, mirrorH, mirrorV);
 }
 
-void Editor::previewPasteOn(const Sprite& background, const SelectionPixels& pixels, Point origin) {
+void Editor::previewPasteOn(const Sprite& background, const SelectionPixels& pixels, Point origin, bool mirrorH, bool mirrorV) {
     if (beforeEdit_.empty() || background.width != image_.width || background.height != image_.height) return;
     image_.pixels = background.pixels;
     const auto& patch = pixels.image;
-    for (int y = std::max(0, -origin.y); y < std::min(patch.height, image_.height - origin.y); ++y) {
-        for (int x = std::max(0, -origin.x); x < std::min(patch.width, image_.width - origin.x); ++x) {
-            const auto pixel = patch.at({x, y});
-            if ((pixel >> 24) && pixels.shape.contains(x, y)) paint({x + origin.x, y + origin.y}, pixel, nullptr);
+    std::vector<std::uint8_t> visited;
+    if (mirrorH || mirrorV) visited.resize(image_.pixels.size());
+    for (int copy = 0; copy < 4; ++copy) {
+        if (((copy & 1) && !mirrorH) || ((copy & 2) && !mirrorV)) continue;
+        for (int y = 0; y < patch.height; ++y) {
+            for (int x = 0; x < patch.width; ++x) {
+                const auto pixel = patch.at({x, y});
+                if (!(pixel >> 24) || !pixels.shape.contains(x, y)) continue;
+                Point p{x + origin.x, y + origin.y};
+                if (copy & 1) p.x = image_.width - 1 - p.x;
+                if (copy & 2) p.y = image_.height - 1 - p.y;
+                if (!image_.contains(p)) continue;
+                const auto index = static_cast<std::size_t>(p.y) * image_.width + p.x;
+                if (!visited.empty() && std::exchange(visited[index], 1)) continue;
+                paint(p, pixel, nullptr);
+            }
         }
     }
 }
 
-void Editor::moveSelection(const Selection& selection, Point offset) {
+void Editor::moveSelection(const Selection& selection, Point offset, bool mirrorH, bool mirrorV) {
     if (beforeEdit_.empty()) return;
     image_.pixels = beforeEdit_;
     if (offset.x == 0 && offset.y == 0) return;
 
-    clear(selection);
-    const int left = std::max({0, selection.left, -offset.x});
-    const int top = std::max({0, selection.top, -offset.y});
-    const int right = std::min({image_.width, selection.right, image_.width - offset.x});
-    const int bottom = std::min({image_.height, selection.bottom, image_.height - offset.y});
-    for (int y = top; y < bottom; ++y) {
-        for (int x = left; x < right; ++x) {
-            if (!selection.contains(x, y)) continue;
-            const auto pixel = beforeEdit_[static_cast<std::size_t>(y) * image_.width + x];
-            if (pixel >> 24) paint({x + offset.x, y + offset.y}, pixel, nullptr);
+    for (int copy = 0; copy < 4; ++copy) {
+        if (((copy & 1) && !mirrorH) || ((copy & 2) && !mirrorV)) continue;
+        clear(selection.reflected(image_.width, image_.height, copy & 1, copy & 2));
+    }
+    std::vector<std::uint8_t> visited;
+    if (mirrorH || mirrorV) visited.resize(image_.pixels.size());
+    for (int copy = 0; copy < 4; ++copy) {
+        if (((copy & 1) && !mirrorH) || ((copy & 2) && !mirrorV)) continue;
+        const auto area = selection.reflected(image_.width, image_.height, copy & 1, copy & 2);
+        const Point delta{(copy & 1) ? -offset.x : offset.x, (copy & 2) ? -offset.y : offset.y};
+        for (int y = std::max(0, area.top); y < std::min(image_.height, area.bottom); ++y) {
+            for (int x = std::max(0, area.left); x < std::min(image_.width, area.right); ++x) {
+                if (!area.contains(x, y)) continue;
+                const Point dest{x + delta.x, y + delta.y};
+                if (!image_.contains(dest)) continue;
+                const auto index = static_cast<std::size_t>(dest.y) * image_.width + dest.x;
+                if (!visited.empty() && std::exchange(visited[index], 1)) continue;
+                const auto pixel = beforeEdit_[static_cast<std::size_t>(y) * image_.width + x];
+                if (pixel >> 24) paint(dest, pixel, nullptr);
+            }
         }
     }
 }
 
-std::optional<Selection> Editor::transformSelection(const Selection& selection, SelectionTransform transform, int degrees) {
+std::optional<Selection> Editor::transformSelection(const Selection& selection, SelectionTransform transform, int degrees, bool mirrorH, bool mirrorV) {
     if (beforeEdit_.empty()) return {};
     image_.pixels = beforeEdit_;
     const int angle = ((degrees % 360) + 360) % 360;
@@ -477,12 +588,17 @@ std::optional<Selection> Editor::transformSelection(const Selection& selection, 
     const int destTop = selection.top + (sourceHeight - destHeight) / 2;
     const Selection bounds{std::max(0, destLeft), std::max(0, destTop),
                            std::min(image_.width, destLeft + destWidth), std::min(image_.height, destTop + destHeight), false};
-    clear(selection);
+    for (int copy = 0; copy < 4; ++copy) {
+        if (((copy & 1) && !mirrorH) || ((copy & 2) && !mirrorV)) continue;
+        clear(selection.reflected(image_.width, image_.height, copy & 1, copy & 2));
+    }
     if (bounds.left >= bounds.right || bounds.top >= bounds.bottom) return {};
 
     const int clippedWidth = bounds.right - bounds.left;
     auto mask = std::make_shared<SelectionMask>(static_cast<std::size_t>(clippedWidth) * (bounds.bottom - bounds.top));
     bool any = false;
+    std::vector<std::uint8_t> visited;
+    if (mirrorH || mirrorV) visited.resize(image_.pixels.size());
     for (int y = bounds.top; y < bounds.bottom; ++y) {
         for (int x = bounds.left; x < bounds.right; ++x) {
             double dx = x - destLeft + 0.5 - destWidth / 2.0;
@@ -494,8 +610,15 @@ std::optional<Selection> Editor::transformSelection(const Selection& selection, 
             if (sx < left || sx >= right || sy < top || sy >= bottom || !selection.contains(sx, sy)) continue;
             (*mask)[static_cast<std::size_t>(y - bounds.top) * clippedWidth + x - bounds.left] = 1;
             any = true;
-            const auto pixel = beforeEdit_[static_cast<std::size_t>(sy) * image_.width + sx];
-            if (pixel >> 24) paint({x, y}, pixel, nullptr);
+            for (int copy = 0; copy < 4; ++copy) {
+                if (((copy & 1) && !mirrorH) || ((copy & 2) && !mirrorV)) continue;
+                const Point source{(copy & 1) ? image_.width - 1 - sx : sx, (copy & 2) ? image_.height - 1 - sy : sy};
+                const Point dest{(copy & 1) ? image_.width - 1 - x : x, (copy & 2) ? image_.height - 1 - y : y};
+                const auto index = static_cast<std::size_t>(dest.y) * image_.width + dest.x;
+                if (!visited.empty() && std::exchange(visited[index], 1)) continue;
+                const auto pixel = beforeEdit_[static_cast<std::size_t>(source.y) * image_.width + source.x];
+                if (pixel >> 24) paint(dest, pixel, nullptr);
+            }
         }
     }
     if (!any) return {};
@@ -514,7 +637,7 @@ std::optional<FloatingPaste> transformPaste(const FloatingPaste& paste, Selectio
     if (!transformed) return {};
     auto pixels = copyPixels(isolated.sprite(), *transformed);
     if (!pixels) return {};
-    return FloatingPaste{paste.background, std::move(*pixels), {transformed->left, transformed->top}};
+    return FloatingPaste{paste.background, std::move(*pixels), {transformed->left, transformed->top}, paste.mirrorH, paste.mirrorV};
 }
 
 std::optional<FloatingPaste> resizePaste(const FloatingPaste& paste, int width, int height, Point origin) {
@@ -547,10 +670,10 @@ std::optional<FloatingPaste> resizePaste(const FloatingPaste& paste, int width, 
         }
     }
     if (!any) return {};
-    return FloatingPaste{paste.background, {std::move(resized), {0, 0, width, height, false, std::move(mask)}}, origin};
+    return FloatingPaste{paste.background, {std::move(resized), {0, 0, width, height, false, std::move(mask)}}, origin, paste.mirrorH, paste.mirrorV};
 }
 
-void Editor::previewShape(const Selection& shape, bool filled, Pixel color, const Selection* selection) {
+void Editor::previewShape(const Selection& shape, bool filled, Pixel color, const Selection* selection, bool mirrorH, bool mirrorV) {
     if (beforeEdit_.empty()) return;
     image_.pixels = beforeEdit_;
     for (int y = std::max(0, shape.top); y < std::min(image_.height, shape.bottom); ++y) {
@@ -558,7 +681,7 @@ void Editor::previewShape(const Selection& shape, bool filled, Pixel color, cons
             if (!shape.contains(x, y)) continue;
             if (filled || !shape.contains(x - 1, y) || !shape.contains(x + 1, y) ||
                           !shape.contains(x, y - 1) || !shape.contains(x, y + 1)) {
-                paint({x, y}, color, selection);
+                paintMirrored({x, y}, color, selection, false, mirrorH, mirrorV);
             }
         }
     }

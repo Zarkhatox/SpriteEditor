@@ -14,6 +14,7 @@ struct SpriteLayer {
     unsigned label = 1;
     unsigned opacity = 100;
     std::wstring name;
+    std::unordered_map<std::uint64_t, Geometry> geometries;
 };
 
 struct LayerResizeRecord {

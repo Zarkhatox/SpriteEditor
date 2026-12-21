@@ -181,6 +181,7 @@ bool SpriteFrame::mergeLayers(std::vector<std::size_t> indices) {
     const auto target = indices.front();
     std::swap(editor, layers[activeLayer].editor);
     SpriteLayer merged = layers[target];
+    merged.geometries.clear();
     merged.visible = true; merged.opacity = 100; merged.editor.reset(std::move(image));
     for (auto it = indices.rbegin(); it != indices.rend(); ++it) layers.erase(layers.begin() + *it);
     layers.insert(layers.begin() + target, std::move(merged));
@@ -333,7 +334,8 @@ bool readFrameLayers(SpriteFrame& frame, std::wstring& error) {
     if (!(manifest >> version)) {
         error = L"Impossible de lire les calques de " + frame.path.filename().native() + L"."; return false;
     }
-    const bool version3 = version == "v3";
+    const bool version4 = version == "v4";
+    const bool version3 = version == "v3" || version4;
     const bool version2 = version == "v2" || version3;
     if (version2) {
         if (!(manifest >> count >> frameOpacity) || frameOpacity > 100) count = 0;
@@ -361,6 +363,23 @@ bool readFrameLayers(SpriteFrame& frame, std::wstring& error) {
         layers[i].visible = visible != 0;
         layers[i].opacity = opacity; layers[i].label = label;
         layers[i].editor.reset(std::move(image));
+        if (version4) {
+            std::size_t countVertices = 0; unsigned color = 0; int mirrorH = 0, mirrorV = 0;
+            if (!(manifest >> countVertices >> color >> mirrorH >> mirrorV) || countVertices > 4096 ||
+                (countVertices != 0 && countVertices < 3) || (mirrorH != 0 && mirrorH != 1) || (mirrorV != 0 && mirrorV != 1)) {
+                error = L"Géométrie de calque invalide."; return false;
+            }
+            Geometry geometry; geometry.color = color; geometry.mirrorH = mirrorH != 0; geometry.mirrorV = mirrorV != 0;
+            for (std::size_t j = 0; j < countVertices; ++j) {
+                Point point{};
+                if (!(manifest >> point.x >> point.y) || !layers[i].editor.sprite().contains(point)) { error = L"Sommet de géométrie invalide."; return false; }
+                geometry.vertices.push_back(point);
+            }
+            if (countVertices) {
+                if (rasterizeGeometry(flattened.width, flattened.height, geometry).pixels != layers[i].editor.sprite().pixels) { error = L"Géométrie incompatible avec le calque."; return false; }
+                layers[i].geometries.emplace(layers[i].editor.revision(), std::move(geometry));
+            }
+        }
     }
     frame.layers = std::move(layers);
     frame.opacity = frameOpacity;
@@ -388,9 +407,18 @@ bool writeFrameLayers(const SpriteFrame& frame, const fs::path& path, std::wstri
     fs::create_directories(temp, ec);
     if (ec) { error = L"Impossible de créer le dossier des calques."; return false; }
     std::ofstream manifest(temp / L"layers.txt");
-    manifest << "v3 " << frame.layers.size() << ' ' << frame.opacity << '\n';
+    manifest << "v4 " << frame.layers.size() << ' ' << frame.opacity << '\n';
     for (std::size_t i = 0; i < frame.layers.size(); ++i) {
         manifest << (frame.layers[i].visible ? 1 : 0) << ' ' << frame.layers[i].opacity << ' ' << frame.layers[i].label << ' ' << std::quoted(names[i]) << '\n';
+        const auto& editor = frame.layerEditor(i);
+        const auto geometry = frame.layers[i].geometries.find(editor.revision());
+        if (geometry == frame.layers[i].geometries.end()) manifest << "0 0 0 0\n";
+        else {
+            const auto& g = geometry->second;
+            manifest << g.vertices.size() << ' ' << g.color << ' ' << g.mirrorH << ' ' << g.mirrorV;
+            for (auto point : g.vertices) manifest << ' ' << point.x << ' ' << point.y;
+            manifest << '\n';
+        }
         const auto& image = i == frame.activeLayer ? frame.editor.sprite() : frame.layers[i].editor.sprite();
         if (!writePng(temp / (std::to_wstring(i) + L".png"), image, error)) {
             manifest.close(); fs::remove_all(temp, ec); return false;

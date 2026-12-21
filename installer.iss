@@ -1,5 +1,5 @@
 #define AppName "SpriteEditor"
-#define AppVersion "0.1.1-alpha"
+#define AppVersion "0.2.0-alpha"
 
 [Setup]
 AppId={{1A9557C8-7022-4A4D-9194-37F8A8AB9BA4}
@@ -16,10 +16,10 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=sprite.ico
 UninstallDisplayIcon={app}\SpriteEditor.exe
-VersionInfoVersion=0.1.1.0
-VersionInfoProductVersion=0.1.1.0
+VersionInfoVersion=0.2.0.0
+VersionInfoProductVersion=0.2.0.0
 OutputDir=dist
-OutputBaseFilename=SpriteEditor-v0.1.1-alpha-setup
+OutputBaseFilename=SpriteEditor-v{#AppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
